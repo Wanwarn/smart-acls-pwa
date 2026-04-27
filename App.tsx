@@ -13,7 +13,7 @@ import autoTable from 'jspdf-autotable';
 // --- 1. TYPES & INTERFACES ---
 
 type RhythmType = 'VF' | 'pVT' | 'Asystole' | 'PEA' | 'ROSC' | null;
-type ViewMode = 'SURVEY' | 'WIZARD' | 'RECORDER';
+type ViewMode = 'SURVEY' | 'WIZARD' | 'RECORDER' | 'BRADY_RECORDER' | 'TACHY_RECORDER';
 
 interface PatientData {
   hn: string;
@@ -24,16 +24,11 @@ interface PatientData {
 }
 
 interface PrimarySurveyData {
-  generalImpression: 'Stable' | 'Critical' | null;
   avpu: 'A' | 'V' | 'P' | 'U' | null;
-  airway: 'Patent' | 'Obstructed' | 'Threatened' | null;
-  breathingStatus: 'Normal' | 'Dyspnea' | 'Apnea' | null;
-  spo2: string;
+  breathingStatus: 'Breathing' | 'Apnea/Gasping' | null;
+  hr: string;
   rr: string;
   pulse: 'Present' | 'Absent' | null;
-  bpSys: string;
-  bpDia: string;
-  skin: 'Normal' | 'Pale' | 'Diaphoretic' | null;
   notes: string;
 }
 
@@ -76,9 +71,9 @@ interface ACLSState {
 type ModalType = 'NONE' | 'ETT' | 'IV_ACCESS' | 'DTX' | 'OTHER_MEDS' | 'RHYTHM_SELECT' | 'SUMMARY' | 'LABS' | 'PROCEDURES' | 'ROSC_CHECKLIST' | 'TOR' | 'EDIT_PATIENT' | 'DIAGNOSIS' | 'VS_NOTE' | 'SHOCK_ENERGY';
 
 const initialSurvey: PrimarySurveyData = {
-  generalImpression: null, avpu: null, airway: null,
-  breathingStatus: null, spo2: '', rr: '',
-  pulse: null, bpSys: '', bpDia: '', skin: null, notes: ''
+  avpu: null,
+  breathingStatus: null, hr: '', rr: '',
+  pulse: null, notes: ''
 };
 
 const initialState: ACLSState = {
@@ -135,6 +130,7 @@ type Action =
   | { type: 'UPDATE_SURVEY'; field: keyof PrimarySurveyData; value: any }
   | { type: 'GO_TO_WIZARD' }
   | { type: 'START_CODE'; rhythm: RhythmType }
+  | { type: 'START_PULSE_CASE'; mode: 'BRADY_RECORDER' | 'TACHY_RECORDER' }
   | { type: 'TICK' }
   | { type: 'ADD_LOG'; category: LogEntry['category']; action: string; detail?: string }
   | { type: 'RESET_CYCLE' }
@@ -169,7 +165,7 @@ const aclsReducer = (state: ACLSState, action: Action): ACLSState => {
     case 'START_CODE':
       // Log the primary survey summary if coming from survey
       const surveySummary = state.survey.avpu ? 
-        `Survey: ${state.survey.generalImpression}, AVPU:${state.survey.avpu}, Airway:${state.survey.airway}, Pulse:${state.survey.pulse}` : 
+        `Survey: AVPU:${state.survey.avpu}, Breathing:${state.survey.breathingStatus}, Pulse:${state.survey.pulse}, HR:${state.survey.hr || '-'}` : 
         'Skipped Primary Survey';
 
       return {
@@ -197,6 +193,26 @@ const aclsReducer = (state: ACLSState, action: Action): ACLSState => {
             action: 'Primary Survey',
             category: 'SURVEY',
             detail: surveySummary
+          }
+        ]
+      };
+
+    case 'START_PULSE_CASE':
+      return {
+        ...state,
+        isActive: true,
+        viewMode: action.mode,
+        startTime: Date.now(),
+        currentRhythm: null,
+        logs: [
+          {
+            id: 'init-pulse-log',
+            timestamp: new Date(),
+            offsetTime: '00:00',
+            seconds: 0,
+            action: action.mode === 'BRADY_RECORDER' ? 'STARTED BRADYCARDIA WITH PULSE PATHWAY' : 'STARTED TACHYCARDIA WITH PULSE PATHWAY',
+            category: 'INFO',
+            detail: `Pulse: ${state.survey.pulse}, HR: ${state.survey.hr || '-'}, Breathing: ${state.survey.breathingStatus || '-'}`
           }
         ]
       };
@@ -529,7 +545,7 @@ export default function ACLSRecorder() {
   useEffect(() => {
     if (state.viewMode === 'SURVEY') {
       const s = state.survey;
-      if (s.avpu === 'U' && s.breathingStatus === 'Apnea' && s.pulse === 'Absent') {
+      if (s.avpu === 'U' && s.breathingStatus === 'Apnea/Gasping' && s.pulse === 'Absent') {
         // Critical Patient - Auto trigger Code
         dispatch({ type: 'GO_TO_WIZARD' });
       }
@@ -607,7 +623,7 @@ export default function ACLSRecorder() {
     // Survey Summary in Header
     doc.setFontSize(9);
     const s = state.survey;
-    const surveyText = `Initial Assessment: ${s.generalImpression || '-'} | AVPU: ${s.avpu || '-'} | Airway: ${s.airway || '-'} | Breathing: ${s.breathingStatus || '-'} (${s.spo2}% / ${s.rr}rpm) | Circ: ${s.pulse || '-'} (${s.bpSys}/${s.bpDia})`;
+    const surveyText = `Initial Assessment: AVPU: ${s.avpu || '-'} | Breathing: ${s.breathingStatus || '-'} | Pulse: ${s.pulse || '-'} | HR: ${s.hr || '-'} / RR: ${s.rr || '-'}`;
     doc.text(surveyText, 20, 55);
 
     // Stats
@@ -691,92 +707,159 @@ export default function ACLSRecorder() {
       setRoscChecklist(prev => ({...prev, [key]: !prev[key]}));
   };
 
+  const handlePrimaryTriage = () => {
+    if (state.survey.pulse === 'Absent') {
+      dispatch({ type: 'GO_TO_WIZARD' });
+      return;
+    }
+
+    if (state.survey.pulse !== 'Present') return;
+
+    const hr = Number(state.survey.hr);
+    if (Number.isFinite(hr) && hr > 0) {
+      if (hr < 50) {
+        dispatch({ type: 'START_PULSE_CASE', mode: 'BRADY_RECORDER' });
+        return;
+      }
+      if (hr >= 150) {
+        dispatch({ type: 'START_PULSE_CASE', mode: 'TACHY_RECORDER' });
+        return;
+      }
+    }
+  };
+
   // --- RENDER HELPERS ---
   
-  const renderPrimarySurvey = () => (
-    <div className="absolute inset-0 z-50 bg-gray-900 overflow-y-auto">
-      <div className="bg-gray-800 p-4 sticky top-0 z-10 border-b border-gray-700 flex justify-between items-center shadow-lg">
-        <h2 className="text-xl font-bold text-white flex items-center gap-2"><ClipboardList className="text-blue-400"/> Primary Survey</h2>
-        <button onClick={() => dispatch({type: 'GO_TO_WIZARD'})} className="px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg text-sm text-gray-300">Skip to Code</button>
-      </div>
-      
-      <div className="p-4 space-y-6 max-w-md mx-auto pb-24">
-         {/* 1. General Impression */}
-         <div className="space-y-2">
-            <h3 className="text-sm font-bold text-blue-400 uppercase">1. สภาพทั่วไป (General)</h3>
-            <div className="grid grid-cols-2 gap-3">
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'generalImpression', value: 'Stable'})} className={`p-4 rounded-xl border font-bold ${state.survey.generalImpression === 'Stable' ? 'bg-green-600 border-green-400' : 'bg-gray-800 border-gray-700'}`}>STABLE</button>
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'generalImpression', value: 'Critical'})} className={`p-4 rounded-xl border font-bold ${state.survey.generalImpression === 'Critical' ? 'bg-red-600 border-red-400 animate-pulse' : 'bg-gray-800 border-gray-700'}`}>CRITICAL</button>
-            </div>
-         </div>
+  const renderPrimarySurvey = () => {
+    const hrValue = Number(state.survey.hr);
+    const hrKnown = Number.isFinite(hrValue) && hrValue > 0;
+    const canTriage = state.survey.pulse === 'Absent' || (state.survey.pulse === 'Present' && hrKnown);
+    const intermediatePulsePath = state.survey.pulse === 'Present' && hrKnown && hrValue >= 50 && hrValue < 150;
 
-         {/* 2. AVPU */}
-         <div className="space-y-2">
-            <h3 className="text-sm font-bold text-blue-400 uppercase flex items-center gap-2"><Eye size={16}/> 2. ความรู้สึกตัว (AVPU)</h3>
+    return (
+      <div className="absolute inset-0 z-50 bg-gray-900 overflow-y-auto">
+        <div className="bg-gray-800 p-4 sticky top-0 z-10 border-b border-gray-700 flex justify-between items-center shadow-lg">
+          <h2 className="text-xl font-bold text-white flex items-center gap-2"><ClipboardList className="text-blue-400"/> Rapid Primary Survey</h2>
+        </div>
+
+        <div className="p-4 space-y-5 max-w-md mx-auto pb-24">
+          <p className="text-xs text-gray-400">คัดกรองใน 10 วินาที: มีชีพจรหรือไม่ → ถ้าไม่มีชีพจรไป Cardiac Arrest, ถ้ามีชีพจรไป Brady/Tachy pathway</p>
+
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-blue-400 uppercase flex items-center gap-2"><Eye size={16}/> AVPU</h3>
             <div className="grid grid-cols-4 gap-2">
-               {['A', 'V', 'P', 'U'].map((level) => (
-                   <button key={level} onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'avpu', value: level})} className={`p-3 rounded-lg border font-bold ${state.survey.avpu === level ? (level === 'U' ? 'bg-red-600 border-red-400' : 'bg-blue-600 border-blue-400') : 'bg-gray-800 border-gray-700'}`}>
-                     {level}
-                   </button>
-               ))}
+              {['A', 'V', 'P', 'U'].map((level) => (
+                <button key={level} onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'avpu', value: level})} className={`p-3 rounded-lg border font-bold ${state.survey.avpu === level ? (level === 'U' ? 'bg-red-600 border-red-400' : 'bg-blue-600 border-blue-400') : 'bg-gray-800 border-gray-700'}`}>
+                  {level}
+                </button>
+              ))}
             </div>
-            {state.survey.avpu === 'U' && <div className="text-red-400 text-xs font-bold flex items-center gap-1 animate-pulse"><AlertTriangle size={12}/> Unresponsive: Check Pulse & Breathing!</div>}
-         </div>
+          </div>
 
-         {/* 3. Airway */}
-         <div className="space-y-2">
-            <h3 className="text-sm font-bold text-blue-400 uppercase flex items-center gap-2"><Wind size={16}/> 3. ทางเดินหายใจ (Airway)</h3>
-            <div className="grid grid-cols-3 gap-2">
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'airway', value: 'Patent'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.airway === 'Patent' ? 'bg-green-600 border-green-400' : 'bg-gray-800 border-gray-700'}`}>Patent</button>
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'airway', value: 'Threatened'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.airway === 'Threatened' ? 'bg-yellow-600 border-yellow-400' : 'bg-gray-800 border-gray-700'}`}>Threatened</button>
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'airway', value: 'Obstructed'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.airway === 'Obstructed' ? 'bg-red-600 border-red-400' : 'bg-gray-800 border-gray-700'}`}>Obstructed</button>
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-blue-400 uppercase flex items-center gap-2"><Wind size={16}/> Breathing</h3>
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'breathingStatus', value: 'Breathing'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.breathingStatus === 'Breathing' ? 'bg-green-600 border-green-400' : 'bg-gray-800 border-gray-700'}`}>Breathing</button>
+              <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'breathingStatus', value: 'Apnea/Gasping'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.breathingStatus === 'Apnea/Gasping' ? 'bg-red-600 border-red-400' : 'bg-gray-800 border-gray-700'}`}>Apnea/Gasping</button>
             </div>
-            {state.survey.airway === 'Obstructed' && <button className="w-full p-2 bg-red-900/50 border border-red-600 text-red-200 rounded text-sm font-bold mt-1">Action: Open Airway / Suction</button>}
-         </div>
+          </div>
 
-         {/* 4. Breathing */}
-         <div className="space-y-2">
-            <h3 className="text-sm font-bold text-blue-400 uppercase">4. การหายใจ (Breathing)</h3>
-            <div className="grid grid-cols-3 gap-2">
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'breathingStatus', value: 'Normal'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.breathingStatus === 'Normal' ? 'bg-green-600 border-green-400' : 'bg-gray-800 border-gray-700'}`}>Normal</button>
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'breathingStatus', value: 'Dyspnea'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.breathingStatus === 'Dyspnea' ? 'bg-yellow-600 border-yellow-400' : 'bg-gray-800 border-gray-700'}`}>Dyspnea</button>
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'breathingStatus', value: 'Apnea'})} className={`p-3 rounded-lg border text-sm font-bold ${state.survey.breathingStatus === 'Apnea' ? 'bg-red-600 border-red-400' : 'bg-gray-800 border-gray-700'}`}>Apnea</button>
-            </div>
-            <div className="grid grid-cols-2 gap-2 mt-2">
-                <input type="number" placeholder="SpO2 %" value={state.survey.spo2} onChange={(e) => dispatch({type: 'UPDATE_SURVEY', field: 'spo2', value: e.target.value})} className="bg-gray-800 border border-gray-700 p-2 rounded text-white text-sm" />
-                <input type="number" placeholder="RR /min" value={state.survey.rr} onChange={(e) => dispatch({type: 'UPDATE_SURVEY', field: 'rr', value: e.target.value})} className="bg-gray-800 border border-gray-700 p-2 rounded text-white text-sm" />
-            </div>
-         </div>
-
-         {/* 5. Circulation */}
-         <div className="space-y-2">
-            <h3 className="text-sm font-bold text-blue-400 uppercase flex items-center gap-2"><Heart size={16}/> 5. การไหลเวียนเลือด (Circulation)</h3>
+          <div className="space-y-2">
+            <h3 className="text-sm font-bold text-blue-400 uppercase flex items-center gap-2"><Heart size={16}/> Pulse Check (≤10 sec)</h3>
             <div className="grid grid-cols-2 gap-3">
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'pulse', value: 'Present'})} className={`p-4 rounded-xl border font-bold ${state.survey.pulse === 'Present' ? 'bg-green-600 border-green-400' : 'bg-gray-800 border-gray-700'}`}>Pulse Present</button>
-               <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'pulse', value: 'Absent'})} className={`p-4 rounded-xl border font-bold ${state.survey.pulse === 'Absent' ? 'bg-red-600 border-red-400' : 'bg-gray-800 border-gray-700'}`}>Pulseless</button>
+              <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'pulse', value: 'Present'})} className={`p-4 rounded-xl border font-bold ${state.survey.pulse === 'Present' ? 'bg-green-600 border-green-400' : 'bg-gray-800 border-gray-700'}`}>Pulse Present</button>
+              <button onClick={() => dispatch({type: 'UPDATE_SURVEY', field: 'pulse', value: 'Absent'})} className={`p-4 rounded-xl border font-bold ${state.survey.pulse === 'Absent' ? 'bg-red-600 border-red-400' : 'bg-gray-800 border-gray-700'}`}>Pulseless</button>
             </div>
-            <div className="flex items-center gap-2 mt-2">
-                <span className="text-sm text-gray-400">BP:</span>
-                <input type="number" placeholder="Sys" value={state.survey.bpSys} onChange={(e) => dispatch({type: 'UPDATE_SURVEY', field: 'bpSys', value: e.target.value})} className="bg-gray-800 border border-gray-700 p-2 rounded text-white w-20 text-center" />
-                <span className="text-gray-500">/</span>
-                <input type="number" placeholder="Dia" value={state.survey.bpDia} onChange={(e) => dispatch({type: 'UPDATE_SURVEY', field: 'bpDia', value: e.target.value})} className="bg-gray-800 border border-gray-700 p-2 rounded text-white w-20 text-center" />
+          </div>
+
+          {state.survey.pulse === 'Present' && (
+            <div className="space-y-2">
+              <h3 className="text-sm font-bold text-blue-400 uppercase">Heart Rate (for pathway)</h3>
+              <div className="grid grid-cols-2 gap-2">
+                <input type="number" placeholder="HR /min" value={state.survey.hr} onChange={(e) => dispatch({type: 'UPDATE_SURVEY', field: 'hr', value: e.target.value})} className="bg-gray-800 border border-gray-700 p-3 rounded text-white text-sm" />
+                <input type="number" placeholder="RR /min (optional)" value={state.survey.rr} onChange={(e) => dispatch({type: 'UPDATE_SURVEY', field: 'rr', value: e.target.value})} className="bg-gray-800 border border-gray-700 p-3 rounded text-white text-sm" />
+              </div>
+
+              {hrKnown && (
+                <div className="text-xs rounded-lg border border-gray-700 p-2 bg-gray-800">
+                  {hrValue < 50 && <span className="text-blue-300">Auto route: Adult Bradycardia With Pulse</span>}
+                  {hrValue >= 150 && <span className="text-orange-300">Auto route: Adult Tachycardia With Pulse</span>}
+                  {intermediatePulsePath && <span className="text-yellow-300">HR 50-149: เลือก pathway ด้วยตนเองด้านล่าง</span>}
+                </div>
+              )}
             </div>
-         </div>
-         
-         <div className="pt-4 pb-20">
-            <button onClick={() => dispatch({type: 'GO_TO_WIZARD'})} className="w-full py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold text-lg shadow-lg flex items-center justify-center gap-2">
-                Proceed to Code Wizard <PlayCircle size={24}/>
+          )}
+
+          {intermediatePulsePath && (
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={() => dispatch({ type: 'START_PULSE_CASE', mode: 'BRADY_RECORDER' })} className="py-3 rounded-xl bg-blue-700 hover:bg-blue-600 font-bold">Go Brady Pathway</button>
+              <button onClick={() => dispatch({ type: 'START_PULSE_CASE', mode: 'TACHY_RECORDER' })} className="py-3 rounded-xl bg-orange-700 hover:bg-orange-600 font-bold">Go Tachy Pathway</button>
+            </div>
+          )}
+
+          <div className="pt-2 pb-20">
+            <button
+              disabled={!canTriage || intermediatePulsePath}
+              onClick={handlePrimaryTriage}
+              className={`w-full py-4 rounded-xl font-bold text-lg shadow-lg flex items-center justify-center gap-2 ${canTriage && !intermediatePulsePath ? 'bg-blue-600 hover:bg-blue-500' : 'bg-gray-700 text-gray-400 cursor-not-allowed'}`}
+            >
+              Continue <PlayCircle size={24}/>
             </button>
-         </div>
+          </div>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
+
+  const renderPulseRecorder = (type: 'BRADY_RECORDER' | 'TACHY_RECORDER') => {
+    const isBrady = type === 'BRADY_RECORDER';
+    return (
+      <>
+        <div className="bg-gray-800 p-4 border-b border-gray-700 shadow-lg z-10 grid grid-cols-2 gap-2 sticky top-0 items-center">
+          <div className="text-center border-r border-gray-600 pr-2">
+            <span className="text-[10px] text-gray-400 uppercase tracking-widest font-bold">Total Time</span>
+            <div className="text-2xl font-mono font-bold text-white mt-1">{formatTime(state.totalSeconds)}</div>
+          </div>
+          <div className="text-center">
+            <span className="text-[10px] text-gray-400 uppercase tracking-widest font-bold">Pathway</span>
+            <div className={`text-base font-bold mt-1 ${isBrady ? 'text-blue-300' : 'text-orange-300'}`}>{isBrady ? 'Adult Bradycardia With Pulse' : 'Adult Tachycardia With Pulse'}</div>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 pb-32 space-y-3">
+          <div className="bg-gray-800 border border-gray-700 rounded-xl p-3 text-sm text-gray-300">
+            Pulse: <span className="font-bold text-white">{state.survey.pulse || '-'}</span> | HR: <span className="font-bold text-white">{state.survey.hr || '-'}</span> | RR: <span className="font-bold text-white">{state.survey.rr || '-'}</span>
+          </div>
+
+          {isBrady ? (
+            <div className="grid grid-cols-2 gap-3">
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'PROCEDURE', action:'Oxygen + monitor + IV access'})} className="p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold text-sm">Initial Support</button>
+              <button onClick={() => dispatch({type:'ADMINISTER_MED', medName:'Atropine'})} className="p-3 bg-blue-900/40 border border-blue-700 rounded-xl font-bold text-sm">Atropine 1 mg</button>
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'PROCEDURE', action:'Transcutaneous Pacing'})} className="p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold text-sm">TCP</button>
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'MED', action:'Epinephrine infusion 2-10 mcg/min'})} className="p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold text-sm">Epi Infusion</button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'PROCEDURE', action:'Oxygen + monitor + IV + 12-lead ECG'})} className="p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold text-sm">Initial Support</button>
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'PROCEDURE', action:'Synchronized cardioversion'})} className="p-3 bg-orange-900/40 border border-orange-700 rounded-xl font-bold text-sm">Sync Cardioversion</button>
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'MED', action:'Adenosine rapid IV push'})} className="p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold text-sm">Adenosine</button>
+              <button onClick={() => dispatch({type:'ADD_LOG', category:'MED', action:'Antiarrhythmic infusion'})} className="p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold text-sm">Antiarrhythmic</button>
+            </div>
+          )}
+
+          <button onClick={() => setActiveModal('VS_NOTE')} className="w-full p-3 bg-gray-800 border border-gray-700 rounded-xl font-bold">Add VS / Clinical Note</button>
+          <button onClick={() => setActiveModal('SUMMARY')} className="w-full p-3 bg-green-700 hover:bg-green-600 rounded-xl font-bold">Open Case Summary</button>
+        </div>
+      </>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-gray-950 text-white font-sans max-w-md mx-auto relative overflow-hidden flex flex-col shadow-2xl">
       
       {/* --- RENDER PRIMARY SURVEY --- */}
       {state.viewMode === 'SURVEY' && renderPrimarySurvey()}
+      {(state.viewMode === 'BRADY_RECORDER' || state.viewMode === 'TACHY_RECORDER') && renderPulseRecorder(state.viewMode)}
 
       {/* --- MODALS --- */}
       {activeModal !== 'NONE' && (
@@ -1420,6 +1503,17 @@ export default function ACLSRecorder() {
          </button>
          <button onClick={() => alert('Navigating to CPR Flow')} className="flex-[3] flex items-center justify-center gap-2 px-4 py-4 bg-gray-800 text-white rounded-2xl hover:bg-gray-700 transition-colors font-bold text-lg active:scale-95 border border-gray-700">
              CPR FLOW VIEW
+         </button>
+      </div>
+      )}
+
+      {(state.viewMode === 'BRADY_RECORDER' || state.viewMode === 'TACHY_RECORDER') && (
+      <div className="bg-gray-900 border-t border-gray-800 p-4 sticky bottom-0 safe-area-bottom z-20 shadow-[0_-5px_15px_rgba(0,0,0,0.5)] flex gap-3">
+         <button onClick={() => setActiveModal('SUMMARY')} className="flex-1 flex items-center justify-center gap-2 px-2 py-4 bg-gray-800 text-white rounded-2xl hover:bg-gray-700 transition-colors font-bold text-sm active:scale-95 border border-gray-700">
+             <FileText size={16} className="text-gray-400"/> SUMMARY
+         </button>
+         <button onClick={() => dispatch({ type: 'GO_TO_WIZARD' })} className="flex-[2] flex items-center justify-center gap-2 px-4 py-4 bg-red-900/60 text-white rounded-2xl hover:bg-red-800 transition-colors font-bold text-sm active:scale-95 border border-red-700">
+             Switch to Cardiac Arrest
          </button>
       </div>
       )}
